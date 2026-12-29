@@ -50,6 +50,7 @@
 #include <freerdp/server/proxy/proxy_config.h>
 #include "proxy_modules.h"
 #include "pf_utils.h"
+#include "pf_udp.h"
 #include "channels/pf_channel_rdpdr.h"
 #include "channels/pf_channel_smartcard.h"
 
@@ -58,6 +59,10 @@
 /* Upper bound for pClientContext::server_messages, the proxy server thread queues whatever the
  * client sends while the proxy client thread might be busy (re)connecting */
 #define PF_CLIENT_MAX_SERVER_MESSAGES 4096ul
+
+/* Windows drops a connection that arrives while it tears down a session that was lost, see
+ * TUNNEL_RECONNECT_PAUSE_MS in libfreerdp/core/connection.c */
+#define PF_CLIENT_NETWORK_LOST_PAUSE_MS 2000
 
 static void channel_data_free(void* obj);
 
@@ -68,6 +73,10 @@ static BOOL proxy_server_reactivate(rdpContext* ps, const rdpContext* pc)
 	WINPR_ASSERT(pc);
 
 	if (!pf_context_copy_settings(ps->settings, pc->settings))
+		return FALSE;
+
+	/* The multitransport settings just copied are those of the connection to the target */
+	if (((const pClientContext*)pc)->udp && !pf_udp_disable(ps->settings))
 		return FALSE;
 
 	/*
@@ -179,6 +188,64 @@ static BOOL pf_client_use_proxy_smartcard_auth(const rdpSettings* settings)
 	return TRUE;
 }
 
+/* Pass data from the target on to the client in front */
+WINPR_ATTR_NODISCARD
+static BOOL pf_client_forward_back_data(pServerContext* ps, pServerStaticChannelContext* channel,
+                                        const BYTE* xdata, size_t xsize, UINT32 flags,
+                                        size_t totalSize)
+{
+	WINPR_ASSERT(ps);
+	WINPR_ASSERT(channel);
+	WINPR_ASSERT(channel->onBackData);
+	switch (channel->onBackData(ps->pdata, channel, xdata, xsize, flags, totalSize))
+	{
+		case PF_CHANNEL_RESULT_PASS:
+			/* Ignore messages for channels that can not be mapped.
+			 * The client might not have enabled support for this specific channel,
+			 * so just drop the message. */
+			if (channel->front_channel_id == 0)
+				return TRUE;
+
+			return ps->context.peer->SendChannelPacket(
+			    ps->context.peer, WINPR_ASSERTING_INT_CAST(UINT16, channel->front_channel_id),
+			    totalSize, flags, xdata, xsize);
+		case PF_CHANNEL_RESULT_DROP:
+			return TRUE;
+		case PF_CHANNEL_RESULT_ERROR:
+		default:
+			return FALSE;
+	}
+}
+
+/* Dynamic channel data that arrived on the UDP tunnel, it leaves on the static channel */
+WINPR_ATTR_NODISCARD
+static BOOL pf_client_forward_drdynvc(pClientContext* pc, const BYTE* data, size_t size,
+                                      UINT32 flags, size_t totalSize)
+{
+	WINPR_ASSERT(pc);
+	WINPR_ASSERT(pc->pdata);
+
+	pServerContext* ps = proxy_data_get_server_context(pc->pdata);
+	WINPR_ASSERT(ps);
+
+	const UINT64 id = freerdp_channels_get_id_by_name(pc->cctx.context.instance,
+	                                                  DRDYNVC_SVC_CHANNEL_NAME);
+	pServerStaticChannelContext* channel = HashTable_GetItemValue(ps->channelsByBackId, &id);
+	if (!channel)
+		return TRUE;
+	return pf_client_forward_back_data(ps, channel, data, size, flags, totalSize);
+}
+
+/* If the target is gone because the network failed, so is the connection of the client in front. It
+ * then reconnects by its own rules, as it would if it was connected to the target. */
+static void pf_client_check_network_lost(pClientContext* pc)
+{
+	WINPR_ASSERT(pc);
+	if (pc->udp && (freerdp_error_info(pc->cctx.context.instance) == ERRINFO_SUCCESS) &&
+	    (freerdp_get_last_error(&pc->cctx.context) == FREERDP_ERROR_CONNECT_TRANSPORT_FAILED))
+		proxy_data_set_network_lost(pc->pdata);
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL pf_client_pre_connect(freerdp* instance)
 {
@@ -267,6 +334,18 @@ static BOOL pf_client_pre_connect(freerdp* instance)
 				return FALSE;
 		}
 	}
+
+	if (config->TargetUDP)
+	{
+		if (!pc->udp)
+			pc->udp = pf_udp_new(pc, pf_client_forward_drdynvc);
+		if (!pc->udp || !pf_udp_enable(settings))
+			return FALSE;
+	}
+	/* Without pc->udp nobody reads from a tunnel, decline it. The settings were copied from the
+	 * client in front, that might have asked for UDP. */
+	else if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, FALSE))
+		return FALSE;
 
 	if (!freerdp_settings_set_bool(settings, FreeRDP_AutoReconnectionEnabled, TRUE))
 		return FALSE;
@@ -449,22 +528,17 @@ static BOOL pf_client_receive_channel_data_hook(freerdp* instance, UINT16 channe
 	if (!channel)
 		return TRUE;
 
-	WINPR_ASSERT(channel->onBackData);
-	switch (channel->onBackData(pdata, channel, xdata, xsize, flags, totalSize))
-	{
-		case PF_CHANNEL_RESULT_PASS:
-			/* Ignore messages for channels that can not be mapped.
-			 * The client might not have enabled support for this specific channel,
-			 * so just drop the message. */
-			if (channel->front_channel_id == 0)
-				return TRUE;
+	if (!pc->udp || (strcmp(channel->channel_name, DRDYNVC_SVC_CHANNEL_NAME) != 0))
+		return pf_client_forward_back_data(ps, channel, xdata, xsize, flags, totalSize);
 
-			return ps->context.peer->SendChannelPacket(
-			    ps->context.peer, WINPR_ASSERTING_INT_CAST(UINT16, channel->front_channel_id),
-			    totalSize, flags, xdata, xsize);
-		case PF_CHANNEL_RESULT_DROP:
+	switch (pf_udp_back_data(pc->udp, xdata, xsize, flags, totalSize))
+	{
+		case PF_UDP_PASS:
+			return pf_client_forward_back_data(ps, channel, xdata, xsize, flags, totalSize) &&
+			       pf_udp_back_forwarded(pc->udp);
+		case PF_UDP_HANDLED:
 			return TRUE;
-		case PF_CHANNEL_RESULT_ERROR:
+		case PF_UDP_ERROR:
 		default:
 			return FALSE;
 	}
@@ -529,6 +603,18 @@ static BOOL sendQueuedChannelData(pClientContext* pc)
 			/* Ignore unmappable channels */
 			if ((channelId == 0) || (channelId == UINT16_MAX))
 				rc = TRUE;
+			else if (pc->udp && (strcmp(ev->channel_name, DRDYNVC_SVC_CHANNEL_NAME) == 0))
+			{
+				rc = pf_udp_front_data(pc->udp, ev->data, ev->data_len, ev->flags, ev->total_size);
+
+				/* A Soft-Sync Request might wait for the message that is out now, the next one can
+				 * be in the queue already. This may write to the client in front, which must be
+				 * able to queue data meanwhile. */
+				Queue_Unlock(pc->cached_server_channel_data);
+				if (rc)
+					rc = pf_udp_check(pc->udp);
+				Queue_Lock(pc->cached_server_channel_data);
+			}
 			else
 			{
 				WINPR_ASSERT(pc->cctx.context.instance->SendChannelPacket);
@@ -540,6 +626,9 @@ static BOOL sendQueuedChannelData(pClientContext* pc)
 		}
 
 		Queue_Unlock(pc->cached_server_channel_data);
+		/* the target might have closed the channel of that message */
+		if (rc && pc->udp)
+			rc = pf_udp_check(pc->udp);
 	}
 
 	return rc;
@@ -648,6 +737,9 @@ static BOOL pf_client_post_connect(freerdp* instance)
 
 	instance->heartbeat->ServerHeartbeat = pf_client_on_server_heartbeat;
 
+	if (pc->udp && !pf_udp_start(pc->udp))
+		return FALSE;
+
 	pc->connected = TRUE;
 
 	/* Send cached channel data */
@@ -687,11 +779,16 @@ static void pf_client_post_disconnect(freerdp* instance)
 
 	pf_channel_rdpdr_client_free(pc);
 
+	pf_udp_stop(pc->udp);
 	pc->connected = FALSE;
 	(void)pf_modules_run_hook(pc->pdata->module, HOOK_TYPE_CLIENT_POST_DISCONNECT, pc->pdata, pc);
 
 	PubSub_UnsubscribeErrorInfo(instance->context->pubSub, pf_client_on_error_info);
 	gdi_free(instance);
+
+	/* The client in front reconnects as soon as it is dropped, give the target time to notice */
+	if (proxy_data_is_network_lost(pdata))
+		(void)WaitForSingleObject(pdata->abort_event, PF_CLIENT_NETWORK_LOST_PAUSE_MS);
 
 	/* Only close the connection if NLA fallback process is done */
 	if (!pc->allow_next_conn_failure)
@@ -717,6 +814,7 @@ static BOOL pf_client_redirect(freerdp* instance)
 	pf_channel_smartcard_client_reset(pc);
 #endif
 	pf_channel_rdpdr_client_reset(pc);
+	pf_udp_redirect(pc->udp);
 
 	return pf_modules_run_hook(pc->pdata->module, HOOK_TYPE_CLIENT_REDIRECT, pc->pdata, pc);
 }
@@ -950,6 +1048,7 @@ static DWORD WINAPI pf_client_thread_proc(pClientContext* pc)
 			break;
 	}
 
+	pf_client_check_network_lost(pc);
 	freerdp_disconnect(instance);
 
 end:
@@ -981,6 +1080,8 @@ static void pf_client_context_free(freerdp* instance, rdpContext* context)
 		return;
 
 	pc->sendChannelData = nullptr;
+	pf_udp_free(pc->udp);
+	pc->udp = nullptr;
 	Queue_Free(pc->cached_server_channel_data);
 	MessageQueue_Free(pc->server_messages);
 	Stream_Free(pc->remote_pem, TRUE);

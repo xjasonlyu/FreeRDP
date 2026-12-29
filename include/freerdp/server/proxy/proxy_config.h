@@ -158,6 +158,10 @@ extern "C"
 
 		UINT32 ServerHandshakeTimeout; /**< Handshake timeout in milliseconds.
 		                                * @since version 3.34.0 */
+
+		BOOL TargetUDP; /**< Connect to the target with TCP and UDP. The client connected to
+		                 * the proxy always uses TCP only.
+		                 * @since version 3.36.0 */
 	};
 
 	/**

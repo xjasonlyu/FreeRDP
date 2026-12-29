@@ -55,6 +55,7 @@
 #include "pf_update.h"
 #include "proxy_modules.h"
 #include "pf_utils.h"
+#include "pf_udp.h"
 #include "channels/pf_channel_drdynvc.h"
 #include "channels/pf_channel_rdpdr.h"
 
@@ -575,6 +576,10 @@ static BOOL pf_server_initialize_peer_connection(freerdp_peer* peer, proxyData* 
 	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, config->GFX))
 		return FALSE;
 
+	/* UDP ends at the proxy, the client in front stays on TCP */
+	if (config->TargetUDP && !pf_udp_disable(settings))
+		return FALSE;
+
 	if (pf_utils_is_passthrough(config))
 	{
 		if (!freerdp_settings_set_bool(settings, FreeRDP_DeactivateClientDecoding, TRUE))
@@ -832,8 +837,10 @@ fail:
 
 	PROXY_LOG_INFO(TAG, ps, "freeing server's channels");
 
+	/* A client does not reconnect after the disconnection sequence that Close sends */
 	WINPR_ASSERT(client->Close);
-	client->Close(client);
+	if (!proxy_data_is_network_lost(pdata))
+		client->Close(client);
 
 	WINPR_ASSERT(client->Disconnect);
 	client->Disconnect(client);

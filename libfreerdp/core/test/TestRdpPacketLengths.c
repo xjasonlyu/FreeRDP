@@ -23,7 +23,9 @@
 #include <winpr/stream.h>
 #include <winpr/ssl.h>
 
+#include "../capabilities.h"
 #include "../connection.h"
+#include "../input.h"
 #include "../mcs.h"
 #include "../rdp.h"
 #include "../security.h"
@@ -355,6 +357,55 @@ out:
 	return ok;
 }
 
+/* A client may append a capability set that numberCapabilities does not count, but
+ * lengthCombinedCapabilities does. Bytes outside of that length are still an error. */
+WINPR_ATTR_NODISCARD
+static BOOL test_confirm_active(BYTE combinedLength, size_t length, BOOL valid)
+{
+	BYTE data[] = {
+		0x00, 0x00, 0x01, 0x00,                         /* shareId */
+		0xEA, 0x03,                                     /* originatorId */
+		0x00, 0x00, combinedLength, 0x00,               /* descriptor length, capability length */
+		0x00, 0x00, 0x00, 0x00,                         /* capability count and padding */
+		0x00, 0x00, 0x0C, 0x00, 0x02, 0x00, 0x00, 0x00, /* uncounted capability set */
+		0x00, 0x00, 0x00, 0x00
+	};
+	BOOL ok = FALSE;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	freerdp* instance = new_client();
+	if (!instance)
+		return FALSE;
+	rdpRdp* rdp = instance->context->rdp;
+	if (freerdp_settings_set_bool(rdp->settings, FreeRDP_ServerMode, TRUE))
+	{
+		wStream* s = Stream_StaticConstInit(&sbuffer, data, length);
+		ok = rdp_recv_confirm_active(rdp, s, (UINT16)length) == valid;
+	}
+	if (!ok)
+		(void)fprintf(stderr, "Confirm Active combined length=%d, length=%zu failed\n",
+		              combinedLength, length);
+	free_client(instance);
+	return ok;
+}
+
+/* Only a PDU that announces no events may carry extra bytes */
+WINPR_ATTR_NODISCARD
+static BOOL test_input(BYTE numberEvents, size_t length, size_t remaining)
+{
+	const BYTE data[28] = { numberEvents };
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	freerdp* instance = new_client();
+	if (!instance)
+		return FALSE;
+	wStream* s = Stream_StaticConstInit(&sbuffer, data, length);
+	const BOOL ok = input_recv(instance->context->rdp->input, s) &&
+	                (Stream_GetRemainingLength(s) == remaining);
+	if (!ok)
+		(void)fprintf(stderr, "Input events=%d, length=%zu failed\n", numberEvents, length);
+	free_client(instance);
+	return ok;
+}
+
 int TestRdpPacketLengths(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* argv[])
 {
 	if (!winpr_InitializeSSL(WINPR_SSL_INIT_DEFAULT))
@@ -374,5 +425,11 @@ int TestRdpPacketLengths(WINPR_ATTR_UNUSED int argc, WINPR_ATTR_UNUSED char* arg
 		    !test_share_compatibility(security, FALSE, TRUE))
 			ok = FALSE;
 	}
+	if (!test_confirm_active(4, 14, TRUE) || !test_confirm_active(16, 26, TRUE) ||
+	    !test_confirm_active(16, 20, FALSE) || !test_confirm_active(4, 26, FALSE))
+		ok = FALSE;
+	if (!test_input(0, 4, 0) || !test_input(0, 16, 0) || !test_input(1, 16, 0) ||
+	    !test_input(1, 28, 12))
+		ok = FALSE;
 	return ok ? 0 : -1;
 }

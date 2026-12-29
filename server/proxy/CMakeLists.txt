@@ -29,6 +29,8 @@ set(${MODULE_PREFIX}_SRCS
     pf_channel.h
     pf_client.c
     pf_client.h
+    pf_udp.c
+    pf_udp.h
     pf_input.c
     pf_input.h
     pf_update.c

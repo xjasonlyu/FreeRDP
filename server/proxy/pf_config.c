@@ -47,6 +47,7 @@
 #include <freerdp/channels/rdpecam.h>
 
 #include "pf_utils.h"
+#include "pf_udp.h"
 
 #define TAG PROXY_TAG("config")
 
@@ -94,6 +95,8 @@ static const char* key_target_cert_pem_content =
     "CertificatePEMContent";                                 /** @since version 3.32.0 */
 static const char* key_target_cert_hash = "CertificateHash"; /** @since version 3.32.0 */
 static const char* key_target_cert_store_path = "CertificateStorePath"; /** @since version 3.33.0 */
+
+static const char* key_target_udp = "UDP"; /** @since version 3.36.0 */
 
 static const char* section_plugins = "Plugins";
 static const char* key_plugins_modules = "Modules";
@@ -366,6 +369,14 @@ static BOOL pf_config_load_target(wIniFile* ini, proxyConfig* config)
 	{
 		if (!pf_config_free_and_copy_string(&config->TargetDomain, target_value))
 			return FALSE;
+	}
+
+	config->TargetUDP = pf_config_get_bool(ini, section_target, key_target_udp, FALSE);
+	if (config->TargetUDP && !pf_udp_supported())
+	{
+		WLog_WARN(TAG, "key '%s.%s' needs a build with -DWITH_RDPEUDP=ON, using TCP only",
+		          section_target, key_target_udp);
+		config->TargetUDP = FALSE;
 	}
 
 	config->TargetSmartcardAuth =
@@ -868,6 +879,8 @@ BOOL pf_server_config_dump(const char* file)
 		goto fail;
 	if (IniFile_SetKeyValueInt(ini, section_target, key_target_tls_seclevel, 1) < 0)
 		goto fail;
+	if (IniFile_SetKeyValueString(ini, section_target, key_target_udp, bool_str_false) < 0)
+		goto fail;
 	if (IniFile_SetKeyValueString(ini, section_target, key_target_user, "optionaltargetuser") < 0)
 		goto fail;
 	if (IniFile_SetKeyValueString(ini, section_target, key_target_domain, "optionaltargetdomain") <
@@ -1111,6 +1124,9 @@ void pf_server_config_print(const proxyConfig* config)
 		CONFIG_PRINT_SECRET_STR(config, TargetCertPEM);
 		CONFIG_PRINT_SECRET_STR(config, TargetCertHash);
 	}
+
+	CONFIG_PRINT_SECTION_KEY(section_target, key_target_udp);
+	CONFIG_PRINT_BOOL(config, TargetUDP);
 
 	CONFIG_PRINT_SECTION(section_input);
 	CONFIG_PRINT_BOOL(config, Keyboard);

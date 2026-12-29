@@ -21,6 +21,7 @@
  * limitations under the License.
  */
 
+#include <winpr/interlocked.h>
 #include <winpr/crypto.h>
 #include <winpr/print.h>
 
@@ -43,6 +44,7 @@ typedef struct
 {
 	proxyData pdata;
 	pClientContext* pc;
+	LONG networkLost; /* accessed by both sides, use Interlocked functions */
 } proxyDataInternal;
 
 WINPR_ATTR_NODISCARD
@@ -467,6 +469,20 @@ void proxy_data_abort_connect(proxyData* pdata)
 	if (pc)
 		freerdp_abort_connect_context(&pc->cctx.context);
 	proxy_data_return_client_context(pdata, pc);
+}
+
+void proxy_data_set_network_lost(proxyData* pdata)
+{
+	WINPR_ASSERT(pdata);
+	proxyDataInternal* pintdata = (proxyDataInternal*)pdata;
+	(void)InterlockedCompareExchange(&pintdata->networkLost, 1, 0);
+}
+
+BOOL proxy_data_is_network_lost(proxyData* pdata)
+{
+	WINPR_ASSERT(pdata);
+	proxyDataInternal* pintdata = (proxyDataInternal*)pdata;
+	return InterlockedCompareExchange(&pintdata->networkLost, 0, 0) != 0;
 }
 
 BOOL proxy_data_shall_disconnect(proxyData* pdata)

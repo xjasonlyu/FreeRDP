@@ -83,4 +83,6 @@ struct p_client_context
 	} computerName;
 
 	wMessageQueue* server_messages;
+
+	struct pf_udp* udp; /* nullptr unless Target/UDP is enabled */
 };

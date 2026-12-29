@@ -42,4 +42,9 @@ struct proxy_server
 	wArrayList* peer_list;
 };
 
+/* The network connection to the target failed: drop the client in front too, instead of telling it
+ * that the server ended the session. Set it before the abort event. */
+void proxy_data_set_network_lost(proxyData* pdata);
+WINPR_ATTR_NODISCARD BOOL proxy_data_is_network_lost(proxyData* pdata);
+
 #endif /* INT_FREERDP_SERVER_PROXY_SERVER_H */

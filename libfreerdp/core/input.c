@@ -941,6 +941,10 @@ BOOL input_recv(rdpInput* input, wStream* s)
 			return FALSE;
 	}
 
+	/* Some clients send a PDU without events as keepalive, followed by an empty event */
+	if (numberEvents == 0)
+		Stream_Seek(s, Stream_GetRemainingLength(s));
+
 	return TRUE;
 }
 

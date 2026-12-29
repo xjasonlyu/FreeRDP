@@ -4899,9 +4899,25 @@ BOOL rdp_recv_confirm_active(rdpRdp* rdp, wStream* s, UINT16 pduLength)
 		return FALSE;
 
 	Stream_Seek(s, lengthSourceDescriptor); /* sourceDescriptor */
+
+	const size_t start = Stream_GetPosition(s);
 	if (!rdp_read_capability_sets(rdp->log, s, rdp->settings, rdp->remoteSettings,
 	                              lengthCombinedCapabilities))
 		return FALSE;
+
+	/* Some clients send more capability sets than numberCapabilities announces.
+	 * lengthCombinedCapabilities includes them, so skip up to the end of the list. */
+	const size_t used = Stream_GetPosition(s) - start;
+	if (used < lengthCombinedCapabilities)
+	{
+		const size_t skip = lengthCombinedCapabilities - used;
+		WLog_Print(rdp->log, WLOG_WARN,
+		           "skipping %" PRIuz " bytes of capability sets the client did not announce",
+		           skip);
+		if (!Stream_CheckAndLogRequiredLengthWLog(rdp->log, s, skip))
+			return FALSE;
+		Stream_Seek(s, skip);
+	}
 
 	if (!settings->ReceivedCapabilities[CAPSET_TYPE_SURFACE_COMMANDS])
 	{
